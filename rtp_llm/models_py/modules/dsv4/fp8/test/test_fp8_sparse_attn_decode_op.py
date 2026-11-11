@@ -2,15 +2,35 @@
 
 from __future__ import annotations
 
+import importlib
 import sys
+import threading
 import types
 import unittest
+from unittest.mock import patch
 
 import torch
 
+from rtp_llm.models_py.modules.dsv4.fp8.decode import fp8_sparse_attn_decode_op
 from rtp_llm.models_py.modules.dsv4.fp8.decode.fp8_sparse_attn_decode_op import (
     SparseAttnV4DecodeFp8Op,
 )
+
+
+class _TrackingLock:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.contended = threading.Event()
+
+    def __enter__(self):
+        if not self._lock.acquire(blocking=False):
+            self.contended.set()
+            self._lock.acquire()
+        return self
+
+    def __exit__(self, *args):
+        self._lock.release()
+        return False
 
 
 class TestSparseAttnV4DecodeFp8Op(unittest.TestCase):
@@ -85,6 +105,60 @@ class TestSparseAttnV4DecodeFp8Op(unittest.TestCase):
             sys.modules.pop("flash_mla_legacy", None)
         else:
             sys.modules["flash_mla_legacy"] = old_flash_mla_legacy
+
+    def test_concurrent_first_probe_waits_for_flash_mla_load(self):
+        entered = threading.Event()
+        release = threading.Event()
+        tracking_lock = _TrackingLock()
+
+        fake_flash_mla = types.ModuleType("rtp_llm.models_py.utils.flash_mla_legacy")
+        fake_flash_mla.flash_mla_with_kvcache = object()
+        fake_flash_mla.get_mla_metadata = object()
+
+        real_import_module = importlib.import_module
+
+        def slow_import(name, package=None):
+            if name == "rtp_llm.models_py.utils.flash_mla_legacy":
+                entered.set()
+                assert release.wait(timeout=5)
+                return fake_flash_mla
+            return real_import_module(name, package)
+
+        saved_available = fp8_sparse_attn_decode_op._FLASH_MLA_AVAILABLE
+        saved_attempted = fp8_sparse_attn_decode_op._flash_mla_load_attempted
+        try:
+            fp8_sparse_attn_decode_op._FLASH_MLA_AVAILABLE = False
+            fp8_sparse_attn_decode_op._flash_mla_load_attempted = False
+            results = [None, None]
+            errors = []
+
+            def worker(idx):
+                try:
+                    results[idx] = fp8_sparse_attn_decode_op._load_flash_mla()
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+
+            with (
+                patch.object(
+                    fp8_sparse_attn_decode_op, "_FLASH_MLA_LOCK", tracking_lock
+                ),
+                patch.object(torch.version, "cuda", "12.9"),
+                patch.object(importlib, "import_module", side_effect=slow_import),
+            ):
+                t0 = threading.Thread(target=worker, args=(0,))
+                t0.start()
+                self.assertTrue(entered.wait(timeout=5))
+                t1 = threading.Thread(target=worker, args=(1,))
+                t1.start()
+                self.assertTrue(tracking_lock.contended.wait(timeout=5))
+                release.set()
+                t0.join(timeout=5)
+                t1.join(timeout=5)
+            self.assertEqual(errors, [])
+            self.assertEqual(results, [True, True])
+        finally:
+            fp8_sparse_attn_decode_op._FLASH_MLA_AVAILABLE = saved_available
+            fp8_sparse_attn_decode_op._flash_mla_load_attempted = saved_attempted
 
 
 if __name__ == "__main__":
