@@ -22,10 +22,17 @@ if is_cuda():
     if major >= 10:
         try:
             from .fp4_linear import CudaFp4GEMMLinear
-        except ImportError as error:
+        except (ImportError, AttributeError, OSError, RuntimeError) as error:
             logger.warning("Optional FP4 Linear backend is unavailable: %s", error)
         else:
             LinearFactory.register(CudaFp4GEMMLinear)
+
+    try:
+        from .fp8_vllm_blockwise_sm120_linear import CudaFp8VllmBlockwiseLinear
+
+        LinearFactory.register(CudaFp8VllmBlockwiseLinear)
+    except ImportError as e:
+        logger.warning("SM120 FP8 blockwise backend unavailable: %s", e)
 
     LinearFactory.register(CudaFp8PerTensorLinear)
     LinearFactory.register(CudaFp8GEMMLinear)
