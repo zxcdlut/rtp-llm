@@ -82,6 +82,16 @@ filegroup(
 )
 
 py_library(
+    name = "arch",
+    srcs = ["utils/arch.py"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//rtp_llm:device_type",
+        "//rtp_llm:torch",
+    ],
+)
+
+py_library(
     name = "tile_kernels_mhc",
     srcs = glob([
         "3rdparty/__init__.py",
@@ -92,7 +102,7 @@ py_library(
     # its z3-solver/apache-tvm-ffi closure, via the pip pkg deps) in runfiles
     # instead of relying on the image's site-packages. Only the locks used by
     # the DSv4 lanes ship tilelang.
-    deps = select({
+    deps = [":arch"] + select({
         "@//:using_cuda13_x86": ["//rtp_llm:tilelang"],
         "@//:using_cuda13_arm": ["//rtp_llm:tilelang"],
         "@//:using_cuda12_9_x86": ["//rtp_llm:tilelang"],
@@ -182,6 +192,23 @@ cc_binary(
     visibility = ["//visibility:public"],
 )
 
+# Source-level policy tests deliberately do not import GPU modules.
+filegroup(
+    name = "prefill_policy_source_data",
+    srcs = [
+        "modules/dsv4/dsv4_kernel_jit_warmup.py",
+        "modules/dsv4/fp8/attention.py",
+        "modules/dsv4/utils.py",
+        "modules/dsv4/fp8/attention_backend.py",
+        "modules/dsv4/fp8/backend_selection.py",
+        "modules/dsv4/fp8/sm120_attention_backend.py",
+        "modules/dsv4/fp8/sm120_projection.py",
+        "utils/arch.py",
+        "//rtp_llm:device_type_source",
+    ],
+    visibility = ["//visibility:public"],
+)
+
 filegroup(
     name = "prefill_optimization_source_data",
     srcs = glob([
@@ -191,6 +218,7 @@ filegroup(
         "3rdparty/tile_kernels/modeling/mhc/**/*.py",
         # Include the shared backend resolver and wrapper for CPU tests.
         "utils/arch.py",
+        "utils/cuda_graph_warmup.py",
         "kernels/cuda/deepgemm_wrapper.py",
         "kernels/cuda/sm120_fp8_blockwise.py",
         # dsv4/_profiler.py wraps the shared model profiler.
@@ -223,6 +251,7 @@ py_library(
         "//rtp_llm:warmup",
         "//rtp_llm/models_py/kernel_tuning",
         "//rtp_llm/resident_weights",
+        "//rtp_llm/models_py/triton_kernels:sm120_ep",
         "//rtp_llm/models_py/triton_kernels:triton_kernels",
         "//rtp_llm/models_py/distributed:deepep_wrapper",
         "//rtp_llm/models_py/distributed:moriep_wrapper",

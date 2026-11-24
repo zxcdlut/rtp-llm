@@ -272,6 +272,13 @@ filegroup(
 )
 
 py_library(
+    name = "device_type",
+    srcs = ["device/device_type.py"],
+    visibility = ["//visibility:public"],
+    deps = [":torch"],
+)
+
+py_library(
     name = "device",
     srcs = glob([
         "device/**/*.py",
@@ -418,6 +425,7 @@ py_library(
         "config/**/*.py",
     ]),
     deps = [
+        ":device_type",
         "//rtp_llm/distribute:distribute",
         "//rtp_llm/models_py/distributed:rank_layout",
         ":multimodal"
