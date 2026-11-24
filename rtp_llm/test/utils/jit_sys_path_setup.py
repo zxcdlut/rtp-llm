@@ -110,6 +110,185 @@ def _cache_key(package_name, version, source_path, record_hash):
     return key
 
 
+def _required_companion_dirs(package_name: str, source_parent: Path) -> list[str]:
+    """Return companion sibling directories (e.g. .libs, deep_gemm_sm120) beside a wheel package."""
+    candidates = [f"{package_name}.libs", f"{package_name}_libs"]
+    if package_name == "deep_gemm":
+        # DeepGEMM 2.8.2+ SM120 wheels place JIT headers in a sibling top-level
+        # deep_gemm_sm120/ directory resolved relative to deep_gemm/__init__.py.
+        candidates.append("deep_gemm_sm120")
+    return [name for name in candidates if (source_parent / name).is_dir()]
+
+
+def _is_real_dir(path: Path) -> bool:
+    return not path.is_symlink() and path.is_dir()
+
+
+def _cache_ancestors_are_real_dirs(
+    target_base: Path, target_site_packages: Path
+) -> bool:
+    return _is_real_dir(target_base) and _is_real_dir(target_site_packages)
+
+
+def _entry_is_intact(entry: Path, source: "Path | None" = None) -> bool:
+    if source is None:
+        return (entry.is_symlink() and entry.exists()) or (
+            not entry.is_symlink() and entry.is_file()
+        )
+    if source.is_symlink():
+        try:
+            return (
+                entry.is_symlink()
+                and entry.exists()
+                and os.readlink(entry) == os.readlink(source)
+            )
+        except OSError:
+            return False
+    return (
+        not entry.is_symlink()
+        and entry.is_file()
+        and entry.stat().st_size == source.stat().st_size
+    )
+
+
+def _companion_dir_is_complete(source: Path, target: Path) -> bool:
+    """Return True when every directory/file in ``source`` exists and is intact in ``target``."""
+    if not source.is_dir() or not _is_real_dir(target):
+        return False
+    found_file = False
+    for dirpath, dirnames, filenames in os.walk(source, followlinks=False):
+        src_dir = Path(dirpath)
+        rel_dir = src_dir.relative_to(source)
+        dst_dir = target / rel_dir
+        if not _is_real_dir(dst_dir):
+            return False
+        for name in dirnames:
+            src_sub = src_dir / name
+            dst_sub = dst_dir / name
+            if src_sub.is_symlink():
+                if not _entry_is_intact(dst_sub, src_sub):
+                    return False
+            elif not _is_real_dir(dst_sub):
+                return False
+        for name in filenames:
+            dst_entry = dst_dir / name
+            if not _entry_is_intact(dst_entry, src_dir / name):
+                return False
+            found_file = True
+    return found_file
+
+
+def _install_leaf_atomically(
+    src_entry: Path, dst_entry: Path, pid: int, *, validate_target: bool = True
+) -> None:
+    tmp_leaf = dst_entry.parent / f".{dst_entry.name}.tmp.{pid}"
+    if tmp_leaf.is_symlink() or tmp_leaf.exists():
+        tmp_leaf.unlink()
+    try:
+        if src_entry.is_symlink():
+            os.symlink(os.readlink(src_entry), tmp_leaf)
+            if not tmp_leaf.is_symlink() or (validate_target and not tmp_leaf.exists()):
+                raise RuntimeError(f"Staged companion entry is incomplete: {tmp_leaf}")
+        else:
+            shutil.copy2(src_entry, tmp_leaf)
+            if not _entry_is_intact(tmp_leaf, src_entry):
+                raise RuntimeError(f"Staged companion entry is incomplete: {tmp_leaf}")
+        os.replace(tmp_leaf, dst_entry)
+    finally:
+        if tmp_leaf.is_symlink() or tmp_leaf.exists():
+            with suppress(OSError):
+                tmp_leaf.unlink()
+
+
+def _stage_and_install_companion_dir(
+    companion_source: Path, companion_target: Path
+) -> None:
+    """Install a companion dir atomically or repair missing leaves in place."""
+    pid = os.getpid()
+    if _is_real_dir(companion_target):
+        # Never move or remove a live companion directory while lockless JIT
+        # readers may be resolving headers from it; repair missing/broken
+        # regular files before symlinks so relative links resolve when validated.
+        deferred_symlinks: list[tuple[Path, Path]] = []
+        for dirpath, dirnames, filenames in os.walk(
+            companion_source, followlinks=False
+        ):
+            src_dir = Path(dirpath)
+            dst_dir = companion_target / src_dir.relative_to(companion_source)
+            if dst_dir.is_symlink() or (dst_dir.exists() and not dst_dir.is_dir()):
+                dst_dir.unlink()
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            for name in list(dirnames):
+                src_sub = src_dir / name
+                dst_sub = dst_dir / name
+                if src_sub.is_symlink():
+                    dirnames.remove(name)
+                    deferred_symlinks.append((src_sub, dst_sub))
+                elif dst_sub.is_symlink() or (
+                    dst_sub.exists() and not dst_sub.is_dir()
+                ):
+                    dst_sub.unlink()
+            for name in filenames:
+                src_entry = src_dir / name
+                dst_entry = dst_dir / name
+                if src_entry.is_symlink():
+                    deferred_symlinks.append((src_entry, dst_entry))
+                elif not _entry_is_intact(dst_entry, src_entry):
+                    _install_leaf_atomically(src_entry, dst_entry, pid)
+        for src_link, dst_link in deferred_symlinks:
+            if not _entry_is_intact(dst_link, src_link):
+                _install_leaf_atomically(src_link, dst_link, pid, validate_target=False)
+        if not _companion_dir_is_complete(companion_source, companion_target):
+            raise RuntimeError(
+                f"Companion directory repair failed verification: {companion_target}"
+            )
+        return
+
+    staging = companion_target.parent / f".{companion_target.name}.tmp.{pid}"
+    if staging.is_symlink():
+        staging.unlink()
+    elif staging.exists():
+        shutil.rmtree(staging)
+    try:
+        shutil.copytree(companion_source, staging, symlinks=True)
+        if not _companion_dir_is_complete(companion_source, staging):
+            raise RuntimeError(f"Staged companion directory is incomplete: {staging}")
+        if companion_target.is_symlink() or (
+            companion_target.exists() and not companion_target.is_dir()
+        ):
+            companion_target.unlink()
+        os.replace(staging, companion_target)
+    finally:
+        if staging.is_symlink():
+            with suppress(OSError):
+                staging.unlink()
+        elif staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _cached_package_is_complete(
+    completion_marker: Path,
+    target_package_path: Path,
+    source_parent: Path,
+    target_site_packages: Path,
+    required_companions: list[str],
+) -> bool:
+    target_base = target_site_packages.parent
+    return (
+        _cache_ancestors_are_real_dirs(target_base, target_site_packages)
+        and not completion_marker.is_symlink()
+        and completion_marker.is_file()
+        and not target_package_path.is_symlink()
+        and target_package_path.exists()
+        and all(
+            _companion_dir_is_complete(
+                source_parent / name, target_site_packages / name
+            )
+            for name in required_companions
+        )
+    )
+
+
 def copy_package_with_lock(package_name, cache_dir):
     """
     Copy a Python package to cache directory with version in name.
@@ -126,6 +305,8 @@ def copy_package_with_lock(package_name, cache_dir):
 
     logging.info(f"[Package Copy] Found {package_name} v{version} at {source_path}")
 
+    source_parent = Path(source_path).parent
+    required_companions = _required_companion_dirs(package_name, source_parent)
     cache_key = _cache_key(package_name, version, source_path, record_hash)
     target_base = Path(cache_dir) / cache_key
     target_site_packages = target_base / "site-packages"
@@ -135,8 +316,16 @@ def copy_package_with_lock(package_name, cache_dir):
     lock_file = Path(cache_dir) / f".{cache_key}.lock"
     completion_marker = target_base / ".copy_complete"
 
-    # Check if already copied and complete
-    if completion_marker.exists() and target_package_path.exists():
+    # Check if already copied and complete. The marker is written last, so an
+    # unmarked tree was never handed out and its copy is (re)done under the
+    # lock. Also verify required companion dirs so older incomplete caches heal.
+    if _cached_package_is_complete(
+        completion_marker,
+        target_package_path,
+        source_parent,
+        target_site_packages,
+        required_companions,
+    ):
         logging.info(
             f"[Package Copy] {package_name} v{version} already cached at {target_base}"
         )
@@ -145,7 +334,13 @@ def copy_package_with_lock(package_name, cache_dir):
     # Use file lock to prevent concurrent copies
     with FileLock(str(lock_file), timeout=300):
         # Double check after acquiring lock
-        if completion_marker.exists() and target_package_path.exists():
+        if _cached_package_is_complete(
+            completion_marker,
+            target_package_path,
+            source_parent,
+            target_site_packages,
+            required_companions,
+        ):
             logging.info(
                 f"[Package Copy] {package_name} v{version} already cached (confirmed after lock)"
             )
@@ -155,10 +350,47 @@ def copy_package_with_lock(package_name, cache_dir):
             f"[Package Copy] Copying {package_name} to {target_package_path}..."
         )
 
-        # Create target directories
+        # Create target directories after stripping any linked/non-dir cache ancestors.
+        for ancestor in (target_base, target_site_packages):
+            if ancestor.is_symlink() or (ancestor.exists() and not ancestor.is_dir()):
+                ancestor.unlink()
+        if completion_marker.is_symlink() or (
+            completion_marker.exists() and not completion_marker.is_file()
+        ):
+            if completion_marker.is_symlink() or not completion_marker.is_dir():
+                completion_marker.unlink()
+            else:
+                shutil.rmtree(completion_marker)
+        if target_package_path.is_symlink():
+            target_package_path.unlink()
         target_site_packages.mkdir(parents=True, exist_ok=True)
 
-        # Remove incomplete copy if exists
+        # If the main package and marker were already published, only repair
+        # missing/broken companion dirs atomically so active readers never lose
+        # the live package or marker.
+        if completion_marker.exists() and target_package_path.exists():
+            try:
+                for companion_name in required_companions:
+                    companion_source = source_parent / companion_name
+                    companion_target = target_site_packages / companion_name
+                    if not _companion_dir_is_complete(
+                        companion_source, companion_target
+                    ):
+                        logging.info(
+                            f"[Package Copy] Repairing {companion_name} directory..."
+                        )
+                        _stage_and_install_companion_dir(
+                            companion_source, companion_target
+                        )
+                return str(target_site_packages)
+            except Exception as e:
+                logging.info(
+                    f"[Package Copy] Failed to repair companion dirs for {package_name}: {e}"
+                )
+                return None
+
+        # Invalidate an incomplete generation before recreating its package.
+        completion_marker.unlink(missing_ok=True)
         if target_package_path.exists():
             shutil.rmtree(target_package_path)
 
@@ -169,21 +401,20 @@ def copy_package_with_lock(package_name, cache_dir):
             else:
                 shutil.copy2(source_path, target_package_path)
 
-            # Also copy .libs directory if it exists (for torch, flashinfer, etc.)
-            source_parent = Path(source_path).parent
-            libs_dirs = [f"{package_name}.libs", f"{package_name}_libs"]
-            for libs_dir_name in libs_dirs:
-                libs_source = source_parent / libs_dir_name
-                if libs_source.exists() and libs_source.is_dir():
-                    libs_target = target_site_packages / libs_dir_name
-                    if not libs_target.exists():
-                        logging.info(
-                            f"[Package Copy] Copying {libs_dir_name} directory..."
-                        )
-                        shutil.copytree(libs_source, libs_target, symlinks=True)
+            # Copy companion directories (e.g. *.libs, *_libs, deep_gemm_sm120).
+            for companion_name in required_companions:
+                companion_source = source_parent / companion_name
+                companion_target = target_site_packages / companion_name
+                logging.info(f"[Package Copy] Copying {companion_name} directory...")
+                _stage_and_install_companion_dir(companion_source, companion_target)
 
             # Verify copy
-            if not target_package_path.exists():
+            if not target_package_path.exists() or any(
+                not _companion_dir_is_complete(
+                    source_parent / name, target_site_packages / name
+                )
+                for name in required_companions
+            ):
                 raise RuntimeError(f"Copy verification failed for {package_name}")
 
             # Create completion marker
@@ -196,9 +427,15 @@ def copy_package_with_lock(package_name, cache_dir):
 
         except Exception as e:
             logging.info(f"[Package Copy] Failed to copy {package_name}: {e}")
-            # Clean up incomplete copy
+            # Clean up incomplete copy; the missing marker means this
+            # generation was never published, so deleting is safe.
+            completion_marker.unlink(missing_ok=True)
             if target_package_path.exists():
                 shutil.rmtree(target_package_path, ignore_errors=True)
+            for companion_name in required_companions:
+                companion_target = target_site_packages / companion_name
+                if companion_target.exists():
+                    shutil.rmtree(companion_target, ignore_errors=True)
             return None
 
 

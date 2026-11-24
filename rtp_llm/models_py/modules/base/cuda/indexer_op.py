@@ -37,6 +37,18 @@ def _fp8_mqa_logits_compat(*args, **kwargs):
     return legacy_fp8_mqa_logits(*args, **kwargs)
 
 
+def _paged_mqa_logits_metadata(*args, **kwargs):
+    """Schedule for ``deep_gemm.fp8_paged_mqa_logits``.
+
+    DeepGEMM 2.8.2 pairs that kernel with a dedicated legacy entry; on SM100
+    its ``get_paged_mqa_logits_metadata`` only serves the fp8_fp4 kernels.
+    """
+    metadata = getattr(deep_gemm, "get_legacy_paged_mqa_logits_metadata", None)
+    if not callable(metadata):
+        metadata = deep_gemm.get_paged_mqa_logits_metadata
+    return metadata(*args, **kwargs)
+
+
 _paged_mqa_context_lens_dim: Optional[int] = None
 
 
@@ -50,12 +62,12 @@ def _get_paged_mqa_logits_metadata_compat(
     # Metadata acceptance alone does not establish the logits ABI. Only the
     # complete logits call below may publish _paged_mqa_context_lens_dim.
     try:
-        return deep_gemm.get_paged_mqa_logits_metadata(lengths, block_kv, num_sms)
+        return _paged_mqa_logits_metadata(lengths, block_kv, num_sms)
     except (AssertionError, RuntimeError) as error:
         if cached_dim is not None:
             raise
         try:
-            return deep_gemm.get_paged_mqa_logits_metadata(flat, block_kv, num_sms)
+            return _paged_mqa_logits_metadata(flat, block_kv, num_sms)
         except (AssertionError, RuntimeError) as fallback_error:
             raise error from fallback_error
 
@@ -100,7 +112,7 @@ def _fp8_paged_mqa_logits_compat(
         try:
             metadata = schedule_metadata
             if metadata is None:
-                metadata = deep_gemm.get_paged_mqa_logits_metadata(
+                metadata = _paged_mqa_logits_metadata(
                     adapted_context_lens,
                     block_kv,
                     deep_gemm.get_num_sms(),

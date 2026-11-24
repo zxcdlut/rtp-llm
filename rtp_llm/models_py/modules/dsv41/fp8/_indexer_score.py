@@ -42,6 +42,8 @@ import torch
 
 from rtp_llm.models_py.modules.dsv4.fp8._indexer_score import (
     deepgemm_supports_block_kv,
+    get_fp8_paged_mqa_logits_metadata,
+    prepare_fp8_paged_mqa_inputs,
     supports_mqa_logits,
     supports_paged_mqa_logits,
 )
@@ -146,6 +148,11 @@ _num_sms_cache: int = 0
 
 def _get_num_sms(device: torch.device) -> int:
     global _num_sms_cache
+    # The schedule must cover the SM count DeepGEMM launches with, which
+    # deep_gemm.set_num_sms() can lower below the physical count.
+    getter = getattr(_deep_gemm, "get_num_sms", None)
+    if callable(getter):
+        return int(getter())
     if _num_sms_cache == 0:
         _num_sms_cache = torch.cuda.get_device_properties(device).multi_processor_count
     return _num_sms_cache
@@ -308,15 +315,18 @@ def fp8_paged_indexer_score(
     kv_4d = kv_pool_uint8.view(num_blocks, block_size, 1, INDEXER_ENTRY_BYTES)
 
     num_sms = _get_num_sms(q_fp8.device)
-    schedule = _deep_gemm.get_paged_mqa_logits_metadata(
-        context_lens, block_size, num_sms
+    q_in, ctx_in, bt_in = prepare_fp8_paged_mqa_inputs(
+        q_fp8, context_lens, block_table, device=q_fp8.device
+    )
+    schedule = get_fp8_paged_mqa_logits_metadata(
+        _deep_gemm, ctx_in, block_size, num_sms
     )
     return _deep_gemm.fp8_paged_mqa_logits(
-        q_fp8.contiguous(),
+        q_in,
         kv_4d,
         w_fold.contiguous(),
-        context_lens,
-        block_table,
+        ctx_in,
+        bt_in,
         schedule,
         max_ctx_len,
     )

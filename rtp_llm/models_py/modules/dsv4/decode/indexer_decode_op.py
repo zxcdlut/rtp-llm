@@ -38,13 +38,14 @@ import os
 
 import torch
 
+from rtp_llm.models_py.modules.dsv4.fp8._indexer_score import (
+    deepgemm_supports_block_kv,
+    get_fp8_paged_mqa_logits_metadata,
+    prepare_fp8_paged_mqa_inputs,
+)
 from rtp_llm.models_py.modules.dsv4.indexer_topk import (
     TorchIndexerTopKBackend,
     select_indexer_topk,
-)
-
-from rtp_llm.models_py.modules.dsv4.fp8._indexer_score import (
-    deepgemm_supports_block_kv,
 )
 
 try:
@@ -269,6 +270,11 @@ class IndexerDecodeV4Op:
         )
 
         B, q_len, H, D = q_indexer.shape
+        if D != self.block_size:
+            raise ValueError(
+                f"DSV4 indexer decode fast path requires head dim {D} == "
+                f"block_size {self.block_size}"
+            )
         T_max = kv_indexer.shape[1]
         device = q_indexer.device
         block_kv = self.page_block_size  # paged blocksize
@@ -289,20 +295,26 @@ class IndexerDecodeV4Op:
         q_fp8 = q_fp8.view(B * q_len, H, D)
 
         # Fold per-token Q scale into ``weights`` (kernel expects scaled weights).
+        unpack_ue8m0_scale = None
         if self.scale_fmt == "ue8m0":
             from rtp_llm.models_py.modules.base.cuda.indexer_op import (
                 _unpack_ue8m0_scale,
             )
 
-            q_scale = _unpack_ue8m0_scale(q_scale)
+            unpack_ue8m0_scale = _unpack_ue8m0_scale
+            q_scale = unpack_ue8m0_scale(q_scale)
         q_scale = q_scale.view(B * q_len, H, 1)
         scaled_weights = (
-            weights.contiguous().view(B * q_len, H, 1).float()
-            * q_scale.float()
-            * self.softmax_scale
-        ).view(B * q_len, H)
+            (
+                weights.contiguous().view(B * q_len, H, 1).float()
+                * q_scale.float()
+                * self.softmax_scale
+            )
+            .view(B * q_len, H)
+            .contiguous()
+        )
 
-        # ---- Quantize K and pack into per-block (data || scale) layout -
+        # ---- Quantize K and pack into per-block striped (K || scale) ---
         # Pad KV to block-aligned T_padded.
         if T_padded != T_max:
             kv_padded = torch.zeros(
@@ -315,61 +327,51 @@ class IndexerDecodeV4Op:
             kv_padded = kv_indexer.contiguous()
 
         k_flat = kv_padded.view(-1, D)  # [B*T_padded, D]
+        use_ue8m0 = self.scale_fmt == "ue8m0"
         k_fp8, k_scale = sgl_per_token_group_quant_fp8(
             k_flat,
             group_size=self.block_size,
             eps=1e-4,
-            column_major_scales=False,
-            scale_tma_aligned=False,
-            scale_ue8m0=(self.scale_fmt == "ue8m0"),
+            column_major_scales=use_ue8m0,
+            scale_tma_aligned=use_ue8m0,
+            scale_ue8m0=use_ue8m0,
         )
-        # k_scale is [B*T_padded, D//group_size] either int32 (ue8m0) or fp32.
-        # Pack each token as: [data fp8 (D bytes)] || [scale fp32 per group].
+        # k_scale is [B*T_padded, D//group_size] either packed int32 (ue8m0) or fp32.
+        # DeepGEMM expects a per-block striped layout matching _indexer_quant_triton:
+        # [0 : block_kv*D) = all K bytes in the block,
+        # [block_kv*D : block_kv*(D+4)) = all fp32 K scales in the block.
         scales_per_token = D // self.block_size  # 1 for D=128, group=128
         head_dim_with_sf = D + scales_per_token * 4  # bytes per token
 
-        # Build [num_blocks, blocksize, 1, head_dim_with_sf] uint8 cache.
         num_blocks = B * num_blocks_per_req
         kv_cache_u8 = torch.zeros(
             (num_blocks, block_kv, 1, head_dim_with_sf),
             dtype=torch.uint8,
             device=device,
         )
-        # Reshape data: per block of block_kv tokens.
-        k_fp8_blk = (
-            k_fp8.view(B, num_blocks_per_req, block_kv, D)
-            .view(
-                num_blocks,
-                block_kv,
-                D,
-            )
+        kv_block_bytes = kv_cache_u8.view(num_blocks, block_kv * head_dim_with_sf)
+        k_data_bytes = block_kv * D
+        kv_block_bytes[:, :k_data_bytes].copy_(
+            k_fp8.view(num_blocks, block_kv, D)
+            .contiguous()
             .view(torch.uint8)
+            .reshape(num_blocks, k_data_bytes)
         )
-        kv_cache_u8[:, :, 0, :D] = k_fp8_blk
-
-        # Scale: k_scale is shape [B*T_padded, scales_per_token].
-        if self.scale_fmt == "ue8m0":
-            # int32 packed scales -> view as 4 bytes each.
-            k_scale_u8 = k_scale.view(
-                B, num_blocks_per_req, block_kv, scales_per_token
-            ).contiguous()
-            k_scale_u8 = k_scale_u8.view(num_blocks, block_kv, scales_per_token).view(
-                torch.uint8
+        k_scale_f32 = (
+            unpack_ue8m0_scale(k_scale)
+            if unpack_ue8m0_scale is not None
+            else k_scale.to(torch.float32)
+        )
+        k_scale_contig = k_scale_f32.contiguous().reshape(
+            num_blocks, block_kv * scales_per_token
+        )
+        if k_scale_contig.stride(-1) != 1:
+            k_scale_contig = k_scale_contig.clone(memory_format=torch.contiguous_format)
+        kv_block_bytes[:, k_data_bytes:].copy_(
+            k_scale_contig.view(torch.uint8).reshape(
+                num_blocks, block_kv * scales_per_token * 4
             )
-            # scales_per_token * 4 bytes per token.
-            kv_cache_u8[:, :, 0, D:].copy_(
-                k_scale_u8.view(num_blocks, block_kv, scales_per_token * 4),
-            )
-        else:
-            k_scale_f32 = k_scale.view(
-                B, num_blocks_per_req, block_kv, scales_per_token
-            ).contiguous()
-            k_scale_u8 = k_scale_f32.view(num_blocks, block_kv, scales_per_token).view(
-                torch.uint8
-            )
-            kv_cache_u8[:, :, 0, D:].copy_(
-                k_scale_u8.view(num_blocks, block_kv, scales_per_token * 4),
-            )
+        )
 
         # ---- block_table: one block-row per request, listing its blocks --
         block_table = torch.arange(
@@ -378,25 +380,28 @@ class IndexerDecodeV4Op:
             device=device,
         ).view(B, num_blocks_per_req)
 
-        # ---- kv_lens (per-(B*q_len) sequence; one entry per Q token) ----
-        # Indexer's "context_lens" are the valid compressed K count per req.
-        kv_lens = compressed_len_per_req.to(torch.int32).contiguous()
-
-        max_seq_len = T_padded
-        schedule_meta = deep_gemm.get_paged_mqa_logits_metadata(
-            kv_lens,
-            block_kv,
-            deep_gemm.get_num_sms(),
+        # ---- kv_lens: DeepGEMM 2.8.2 requires contiguous 2-D [B, next_n] ----
+        kv_lens = (
+            compressed_len_per_req.to(device=device, dtype=torch.int32)
+            .view(B, 1)
+            .expand(B, q_len)
+            .contiguous()
         )
 
-        # q shape for the kernel is [B, q_len, H, D] fp8.
-        q_fp8_in = q_fp8.view(B, q_len, H, D)
+        max_seq_len = T_padded
+        q_fp8_in, kv_lens_in, block_table_in = prepare_fp8_paged_mqa_inputs(
+            q_fp8.view(B, q_len, H, D), kv_lens, block_table
+        )
+        schedule_meta = get_fp8_paged_mqa_logits_metadata(
+            deep_gemm, kv_lens_in, block_kv, deep_gemm.get_num_sms()
+        )
+
         logits = deep_gemm.fp8_paged_mqa_logits(
             q_fp8_in,
             kv_cache_u8,
             scaled_weights,
-            kv_lens,
-            block_table,
+            kv_lens_in,
+            block_table_in,
             schedule_meta,
             max_seq_len,
             clean_logits=False,
@@ -407,7 +412,7 @@ class IndexerDecodeV4Op:
         idxs = select_indexer_topk(
             logits,
             self.index_topk,
-            lengths=compressed_len_per_req.view(B, 1).expand(B, q_len).reshape(-1),
+            lengths=kv_lens.reshape(-1),
         )
 
         out_buffer.copy_(idxs)
