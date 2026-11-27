@@ -710,7 +710,16 @@ TEST_F(StreamCacheResourceTest, testEmbeddingPromptOutputsRecomputeEvenWithCache
         config.calculate_loss       = 0;
         config.return_prompt_logits = true;
         EXPECT_FALSE(resource.enableCacheLookup());
-        config.return_prompt_logits        = false;
+        config.return_prompt_logits = false;
+        config.return_hidden_states = true;
+        config.hidden_states_last_n = 4;
+        EXPECT_FALSE(resource.enableCacheLookup());
+        config.hidden_states_last_n = 1;
+        EXPECT_TRUE(resource.enableCacheLookup());
+        config.return_hidden_states = false;
+        config.hidden_states_last_n = 4;
+        EXPECT_TRUE(resource.enableCacheLookup());
+        config.hidden_states_last_n        = 1;
         input.custom_output_token_position = 0;
         EXPECT_FALSE(resource.enableCacheLookup());
         input.custom_output_token_position = -1;

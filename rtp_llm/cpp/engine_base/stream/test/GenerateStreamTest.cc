@@ -516,6 +516,52 @@ TEST_F(GenerateStreamTest, prefillOnlyValidationPreservesCacheSetting) {
     EXPECT_TRUE(config.reuse_cache);
 }
 
+TEST_F(GenerateStreamTest, lastNHiddenStatesValidation) {
+    GenerateConfig config;
+    config.max_new_tokens       = 1;
+    config.return_hidden_states = true;
+
+    config.hidden_states_last_n = 1;
+    EXPECT_NO_THROW(config.validatePrefillOnly());
+    config.hidden_states_last_n = 8;
+    EXPECT_NO_THROW(config.validatePrefillOnly());
+    config.hidden_states_last_n = 0;
+    EXPECT_THROW(config.validatePrefillOnly(), std::invalid_argument);
+    config.hidden_states_last_n = -1;
+    EXPECT_THROW(config.validatePrefillOnly(), std::invalid_argument);
+
+    // Without the master switch the knob is ignored, even with an invalid value.
+    config.return_hidden_states = false;
+    config.hidden_states_last_n = 0;
+    EXPECT_NO_THROW(config.validatePrefillOnly());
+}
+
+TEST_F(GenerateStreamTest, lastNHiddenStatesFlagSetDuringConstruction) {
+    for (const int last_n : {1, 4}) {
+        SCOPED_TRACE(last_n);
+        auto input                                   = std::make_shared<GenerateInput>();
+        input->generate_config                       = std::make_shared<GenerateConfig>();
+        input->generate_config->max_new_tokens       = 1;
+        input->generate_config->return_hidden_states = true;
+        input->generate_config->hidden_states_last_n = last_n;
+        input->begin_time_us                         = autil::TimeUtility::currentTimeInMicroSeconds();
+        input->input_ids                             = torch::tensor({1, 2, 3}, torch::kInt32);
+
+        ModelConfig model_config;
+        model_config.max_seq_len = 2048;
+        model_config.vocab_size  = 1024;
+        RuntimeConfig   runtime_config;
+        ResourceContext resource_context;
+
+        GenerateStreamPtr stream;
+        EXPECT_NO_THROW(stream = std::make_shared<NormalGenerateStream>(
+                            input, model_config, runtime_config, resource_context, nullptr));
+        ASSERT_NE(stream, nullptr);
+        EXPECT_EQ(stream->needLastNHiddenStates(), last_n > 1);
+        EXPECT_EQ(stream->needReturnHiddenStates(), last_n > 1);
+    }
+}
+
 TEST_F(GenerateStreamTest, promptScoringNormalizesGenerationSettingsDuringConstruction) {
     for (const int initial_max_new_tokens : {0, 7}) {
         SCOPED_TRACE(initial_max_new_tokens);

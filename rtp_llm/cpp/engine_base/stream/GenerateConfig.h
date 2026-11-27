@@ -77,6 +77,7 @@ public:
     std::vector<std::string> select_tokens_str;
     int                      calculate_loss           = 0;
     int                      hidden_states_cut_dim    = 0;
+    int                      hidden_states_last_n     = 1;
     bool                     return_logits            = false;
     bool                     return_prompt_logits     = false;
     int                      prompt_logits_top_k      = 64;
@@ -163,6 +164,10 @@ public:
         }
         if (return_prompt_logits) {
             enforcePromptScoringConstraints();
+        }
+        if (return_hidden_states && hidden_states_last_n < 1) {
+            throw std::invalid_argument("hidden_states_last_n must be >= 1 when return_hidden_states is set, got "
+                                        + std::to_string(hidden_states_last_n));
         }
         if (!isPrefillOnly()) {
             return;
@@ -255,6 +260,7 @@ public:
                      << ", return_hidden_states:" << return_hidden_states
                      << ", return_all_hidden_states:" << return_all_hidden_states
                      << ", hidden_states_cut_dim:" << hidden_states_cut_dim
+                     << ", hidden_states_last_n:" << hidden_states_last_n
                      << ", normalized_hidden_states:" << normalized_hidden_states
                      << ", return_output_ids:" << return_output_ids << ", return_input_ids:" << return_input_ids
                      << ", is_streaming:" << is_streaming << ", timeout_ms:" << timeout_ms << ", top_k:" << top_k
@@ -345,6 +351,7 @@ public:
         JSONIZE(return_all_hidden_states);
         JSONIZE(accept_compact_output);
         JSONIZE(hidden_states_cut_dim);
+        JSONIZE(hidden_states_last_n);
         JSONIZE(normalized_hidden_states);
         JSONIZE(return_output_ids);
         JSONIZE(return_input_ids);

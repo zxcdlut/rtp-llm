@@ -116,14 +116,15 @@ GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateIn
             }
         }
 
-        if (generate_input_->generate_config->return_hidden_states && update_info.hidden_states.defined()) {
+        if (generate_input_->generate_config->return_hidden_states && update_info.hidden_states.defined()
+            && !needLastNHiddenStates()) {
             if (update_info.hidden_states.size(0) == 1) {
                 generate_output.hidden_states = update_info.hidden_states.cpu();
             } else {
                 generate_output.hidden_states = update_info.hidden_states.narrow(0, i, 1).cpu();
             }
         }
-        if (generate_input_->generate_config->return_all_hidden_states) {
+        if (generate_input_->generate_config->return_all_hidden_states || needLastNHiddenStates()) {
             const torch::Tensor* all_hidden_states               = nullptr;
             int64_t              shared_all_hidden_states_length = 0;
             if (update_info.all_hidden_states.defined() && iter_count_ == 1) {
@@ -137,8 +138,19 @@ GenerateOutputs NormalGenerateStream::prepareGenerateOutput(const StreamUpdateIn
                 if (!all_hidden_states_cpu.defined()) {
                     all_hidden_states_cpu = all_hidden_states->cpu();
                 }
-                generate_output.all_hidden_states               = all_hidden_states_cpu;
-                generate_output.shared_all_hidden_states_length = shared_all_hidden_states_length;
+                if (generate_input_->generate_config->return_all_hidden_states) {
+                    generate_output.all_hidden_states               = all_hidden_states_cpu;
+                    generate_output.shared_all_hidden_states_length = shared_all_hidden_states_length;
+                }
+                if (needLastNHiddenStates()) {
+                    // Prompt-tail rows are identical across beams/return sequences; take the first copy's tail.
+                    const int64_t last_n = generate_input_->generate_config->hidden_states_last_n;
+                    const int64_t rows   = all_hidden_states_cpu.size(0);
+                    const int64_t seq_rows =
+                        shared_all_hidden_states_length > 0 ? shared_all_hidden_states_length : rows;
+                    const int64_t keep            = std::min(last_n, seq_rows);
+                    generate_output.hidden_states = all_hidden_states_cpu.narrow(0, seq_rows - keep, keep);
+                }
             }
         }
         if (loss_.defined()) {
@@ -260,7 +272,8 @@ void NormalGenerateStream::updateOutput(const StreamUpdateInfo& update_info) {
     }
     // Decode handoff may consume the first iteration without prompt hidden states.
     // Never retain a later decode token as the prompt for the final response.
-    if (!isStreaming() && iter_count_ == 1 && generate_input_->generate_config->return_all_hidden_states
+    if (!isStreaming() && iter_count_ == 1
+        && (generate_input_->generate_config->return_all_hidden_states || needLastNHiddenStates())
         && update_info.shared_all_hidden_states_length > 0 && update_info.all_hidden_states.defined()
         && !all_hidden_states_.defined()) {
         // The dispatcher supplies a view into its reusable output buffer.
