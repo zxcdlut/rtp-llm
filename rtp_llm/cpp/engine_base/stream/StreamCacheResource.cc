@@ -530,6 +530,7 @@ bool StreamCacheResource::enableCacheLookup() const {
     const auto& config = *stream_->generateConfig();
     if (stream_->hasInputEmbeddings()
         && (config.return_all_hidden_states || config.calculate_loss != 0 || config.return_prompt_logits
+            || (config.return_hidden_states && config.hidden_states_last_n > 1)
             || stream_->generateInput()->custom_output_token_position >= 0)) {
         return false;
     }

@@ -168,6 +168,8 @@ message GenerateConfigPB {
     // Accept shared prompt all_hidden_states and packed softmax_probs; absent means legacy output.
     // Only changes the wire layout; does not enable the corresponding return_* fields.
     bool accept_compact_output = 77;
+    // Keep the last N prompt tokens' hidden states when return_hidden_states is set; 1 = legacy last token.
+    int32 hidden_states_last_n = 78;
 }
 
 message MMPreprocessConfigPB {

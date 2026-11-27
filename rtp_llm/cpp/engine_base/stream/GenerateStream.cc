@@ -130,6 +130,10 @@ GenerateStream::GenerateStream(const shared_ptr<GenerateInput>& input,
     if (generate_input_->generate_config->return_all_hidden_states) {
         setReturnLastHiddenStates(true);
     }
+    if (generate_input_->generate_config->return_hidden_states
+        && generate_input_->generate_config->hidden_states_last_n > 1) {
+        setNeedLastNHiddenStates(true);
+    }
     complete_token_ids_ = std::make_shared<CompleteTokenIds>(
         init_batch_size, maxBatchSize(), max_seq_len_, model_config.attn_config.tokens_per_block);
     complete_token_ids_->init(input, extra_reserve_token_num);

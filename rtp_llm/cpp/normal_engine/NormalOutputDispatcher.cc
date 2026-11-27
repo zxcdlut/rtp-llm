@@ -434,11 +434,17 @@ void NormalOutputDispatcher::dispatchSingleStream(GenerateStreamPtr    stream,
     torch::Tensor all_hidden_states;
     int64_t       shared_all_hidden_states_length = 0;
     if (stream->needReturnHiddenStates()) {
-        all_hidden_states = model_output.all_hidden_states.narrow(0, token_offset, token_size);
+        int64_t keep = token_size;
+        if (stream->needLastNHiddenStates() && !stream->generateConfig()->return_all_hidden_states) {
+            // Context streams may hold N copies of the same prompt; keep the tail of each copy.
+            const int64_t rows_per_seq = token_size / cur_batch_size;
+            keep = std::min<int64_t>(stream->generateConfig()->hidden_states_last_n, rows_per_seq) * cur_batch_size;
+        }
+        all_hidden_states = model_output.all_hidden_states.narrow(0, token_offset + token_size - keep, keep);
         if (stream->isContextStream()) {
             // Prefill may execute N copies of the same prompt. Serialize only
             // the first input row in the singleton all_hidden_states payload.
-            shared_all_hidden_states_length = token_size / cur_batch_size;
+            shared_all_hidden_states_length = keep / cur_batch_size;
         }
     }
 

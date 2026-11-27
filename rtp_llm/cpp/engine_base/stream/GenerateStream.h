@@ -445,6 +445,14 @@ public:
         return_all_hidden_states_ = flag;
     }
 
+    void setNeedLastNHiddenStates(bool flag) {
+        need_last_n_hidden_states_ = flag;
+    }
+
+    bool needLastNHiddenStates() const {
+        return need_last_n_hidden_states_;
+    }
+
     bool forceDisableSpRun() const {
         return generate_input_->generate_config->force_disable_sp_run;
     }
@@ -454,7 +462,7 @@ public:
     }
 
     bool needReturnHiddenStates() {
-        return return_all_hidden_states_;
+        return return_all_hidden_states_ || need_last_n_hidden_states_;
     }
 
     void holdKVCacheForPDSep();
@@ -992,7 +1000,8 @@ protected:
     uint64_t                           normal_async_epoch_counter_       = 0;
     std::shared_ptr<std::atomic<bool>> grpc_normal_device_state_pending_ = std::make_shared<std::atomic<bool>>(false);
 
-    bool return_all_hidden_states_ = false;
+    bool return_all_hidden_states_  = false;
+    bool need_last_n_hidden_states_ = false;
 
     std::optional<torch::Tensor> context_position_ids_;
     PositionIdsStyle             mm_position_ids_style_;

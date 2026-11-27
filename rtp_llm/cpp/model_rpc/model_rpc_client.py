@@ -713,6 +713,9 @@ def trans_input(input_py: GenerateInput):
     generate_config_pb.hidden_states_cut_dim = (
         input_py.generate_config.hidden_states_cut_dim
     )
+    generate_config_pb.hidden_states_last_n = (
+        input_py.generate_config.hidden_states_last_n
+    )
     generate_config_pb.normalized_hidden_states = (
         input_py.generate_config.normalized_hidden_states
     )
