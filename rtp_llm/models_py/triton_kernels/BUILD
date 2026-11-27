@@ -114,6 +114,6 @@ py_library(
 py_library(
     name = "peer_all_reduce",
     srcs = ["peer_all_reduce.py"],
-    deps = ["//rtp_llm:torch"],
+    deps = ["//rtp_llm:torch", "//rtp_llm:triton"],
     visibility = ["//visibility:public"],
 )
